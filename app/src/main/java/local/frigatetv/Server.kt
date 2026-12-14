@@ -17,6 +17,7 @@ data class Server(
     val user: String = "",
     val password: String = "",
     val rtspPort: Int = Config.RTSP_PORT,
+    val name: String = "",
 ) {
     val base: String get() = "${if (https) "https" else "http"}://$host:$port"
     val id: String get() = "$host:$port"
@@ -29,16 +30,19 @@ data class Server(
             return "rtsp://$cred$host:$rtspPort"
         }
 
+    val displayName: String get() = name.ifBlank { host }
+
     /** Подпись для списков в настройках. */
     val label: String
         get() = buildString {
+            if (name.isNotBlank()) append("$name · ")
             append(id)
             if (https) append(" · HTTPS")
             if (hasAuth) append(" · $user")
         }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("host", host).put("port", port).put("https", https).put("insecure", insecure)
+        .put("name", name).put("host", host).put("port", port).put("https", https).put("insecure", insecure)
         .put("user", user).put("password", password).put("rtspPort", rtspPort)
 
     companion object {
@@ -46,6 +50,7 @@ data class Server(
 
         fun fromJson(o: JSONObject) = Server(
             host = o.getString("host"),
+            name = o.optString("name", ""),
             port = o.optInt("port", Config.FRIGATE_PORT),
             https = o.optBoolean("https", false),
             insecure = o.optBoolean("insecure", false),

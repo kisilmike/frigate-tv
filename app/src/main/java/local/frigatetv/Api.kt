@@ -57,7 +57,7 @@ object Api {
      * GET к серверу с авторизацией. Если сервер ответил 401 (сессия истекла), входим заново и повторяем один раз.
      * [read] выполняется на потоке ввода-вывода, пока соединение открыто.
      */
-    private suspend fun <T> call(
+    internal suspend fun <T> call(
         server: Server,
         path: String,
         readTimeoutMs: Int = 8000,

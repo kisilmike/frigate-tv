@@ -3,8 +3,8 @@ package local.frigatetv
 /** Параметры по умолчанию. Адреса серверов задаются в приложении (Настройки). */
 object Config {
     const val APP_NAME = "Frigate TV"
-    const val APP_VERSION = "0.4"
-    const val APP_DATE = "30.10.2026"
+    const val APP_VERSION = "0.5.4"
+    const val APP_DATE = "14.12.2026"
 
     const val FRIGATE_PORT = 5000
     const val RTSP_PORT = 8554
@@ -43,12 +43,10 @@ object Config {
 
     /** Удержание: пауза до начала непрерывной перемотки и период тиков. */
     const val HOLD_START_DELAY_MS = 450L
-    const val HOLD_TICK_MS = 500L
+    const val HOLD_TICK_MS = 125L
 
-    /** Первые HOLD_SLOW_PHASE_SEC секунд удержания шаг HOLD_SLOW_STEP_SEC, потом HOLD_FAST_STEP_SEC. */
-    const val HOLD_SLOW_PHASE_SEC = 10.0
-    const val HOLD_SLOW_STEP_SEC = 60.0
-    const val HOLD_FAST_STEP_SEC = 1800.0
+    /** Скорости: секунд архива за секунду удержания. */
+    val SCRUB_SPEEDS = doubleArrayOf(60.0, 300.0, 600.0)
 
     /** Высота кадров из записей при быстрой перемотке (пикселей). */
     const val FRAME_HEIGHT = 480

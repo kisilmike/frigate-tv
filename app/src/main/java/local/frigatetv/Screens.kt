@@ -1,11 +1,14 @@
 package local.frigatetv
 
+import android.content.res.Configuration
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,9 +19,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -52,6 +59,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -82,7 +90,9 @@ fun App() {
     val ctx = LocalContext.current
     var servers by remember { mutableStateOf(Settings.loadServers(ctx)) }
     val groups = remember { mutableStateMapOf<String, Group>() }
+    var selectedServerId by remember { mutableStateOf<String?>(null) }
     var opened by remember { mutableStateOf<Camera?>(null) }
+    var openedWall by remember { mutableStateOf<Double?>(null) }
     var lastKey by remember { mutableStateOf<String?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var order by remember { mutableStateOf(Settings.loadOrder(ctx)) }
@@ -109,9 +119,13 @@ fun App() {
     BackHandler(enabled = showSettings) { showSettings = false }
     BackHandler(enabled = !showSettings && opened != null) { opened = null }
 
-    val ordered = servers.mapNotNull { groups[it.id] }
+    val visibleServers = if (servers.size <= 1) servers else servers.filter { it.id == selectedServerId }
+    BackHandler(enabled = !showSettings && opened == null && servers.size > 1 && selectedServerId != null) {
+        selectedServerId = null
+    }
+    val ordered = visibleServers.mapNotNull { groups[it.id] }
     val anyLoaded = ordered.any { it.cams != null }
-    val shown = servers.map { s -> (groups[s.id] ?: Group(s, null, "загрузка…")).ordered(order[s.id]) }
+    val shown = visibleServers.map { s -> (groups[s.id] ?: Group(s, null, "загрузка…")).ordered(order[s.id]) }
     val allCams = shown.flatMap { it.cams.orEmpty() }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -122,40 +136,87 @@ fun App() {
                 if (result != null) {
                     Settings.saveServers(ctx, result)
                     opened = null
+                    selectedServerId = null
                     servers = result
                 }
             }
-            !anyLoaded -> LoadingScreen(servers, ordered) { showSettings = true }
+            servers.size > 1 && visibleServers.isEmpty() -> ServerPicker(servers,
+                onSelect = { selectedServerId = it.id }, onSettings = { showSettings = true })
+            !anyLoaded -> LoadingScreen(visibleServers, ordered) { showSettings = true }
             cam != null -> key(cam.key) {
                 PlayerScreen(
                     cam,
-                    onSwitch = { dir ->
+                    initialWall = openedWall,
+                    onSwitch = { dir, wall ->
                         val i = allCams.indexOfFirst { it.key == cam.key }
                         if (i >= 0 && allCams.size > 1) {
                             val next = allCams[(i + dir + allCams.size) % allCams.size]
                             lastKey = next.key
+                            openedWall = wall
                             opened = next
                         }
                     },
                 ) { opened = null }
             }
-            else -> Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f)) {
-                    GridScreen(
-                        shown, servers.size > 1, lastKey,
-                        onReorder = { id, names ->
-                            order = order + (id to names)
-                            Settings.saveOrder(ctx, order)
-                        },
-                    ) {
-                        lastKey = it.key
-                        opened = it
-                    }
-                }
-                Footer(servers) { showSettings = true }
+            else -> GridScreen(
+                shown, false, lastKey,
+                onReorder = { id, names ->
+                    order = order + (id to names)
+                    Settings.saveOrder(ctx, order)
+                },
+                footer = { Footer(visibleServers) { showSettings = true } },
+            ) {
+                lastKey = it.key
+                openedWall = null
+                opened = it
             }
         }
     }
+}
+
+@Composable
+fun ServerPicker(servers: List<Server>, onSelect: (Server) -> Unit, onSettings: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("Выберите сервер", color = Color.White, fontSize = 26.sp,
+            modifier = Modifier.padding(vertical = 16.dp))
+        servers.forEachIndexed { index, server ->
+            var focused by remember(server.id) { mutableStateOf(false) }
+            val shape = RoundedCornerShape(18.dp)
+            Column(
+                (if (index == 0) Modifier.focusRequester(focus) else Modifier)
+                    .widthIn(max = 720.dp).fillMaxWidth().heightIn(min = 112.dp)
+                    .onFocusChanged { focused = it.isFocused }
+                    .border(if (focused) 2.dp else 1.dp,
+                        if (focused) Color(0xFF8AB4F8) else Color(0xFF303842), shape)
+                    .background(if (focused) Color(0xFF243850) else Color(0xFF171E27), shape)
+                    .clickable { onSelect(server) }.padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(server.displayName, color = Color.White, fontSize = 24.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(server.id, color = Color(0xFF9AA7B7), fontSize = 14.sp)
+            }
+        }
+        SettingsLink(onSettings)
+    }
+}
+
+@Composable
+private fun SettingsLink(onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Text(
+        "Настройки", color = Color(0xFF8AB4F8), fontSize = 16.sp,
+        modifier = Modifier.onFocusChanged { focused = it.isFocused }
+            .border(if (focused) 2.dp else 0.dp,
+                if (focused) Color(0xFF8AB4F8) else Color.Transparent, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 14.dp),
+    )
 }
 
 @Composable
@@ -182,22 +243,18 @@ fun LoadingScreen(servers: List<Server>, groups: List<Group>, onSettings: () -> 
 
 @Composable
 fun Footer(servers: List<Server>, onSettings: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().background(Color(0xFF0B0B0B)).padding(horizontal = 24.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(
-            text = "${Config.APP_NAME} · версия ${Config.APP_VERSION} от ${Config.APP_DATE}",
-            color = Color(0xFF9AA0A6),
-            fontSize = 14.sp,
-        )
-        Text(
-            text = "   ·   " + if (servers.size == 1) "сервер ${servers[0].id}" else "серверов: ${servers.size}",
-            color = Color(0xFF6F757B),
-            fontSize = 14.sp,
-        )
-        Spacer(Modifier.weight(1f))
-        TvButton("Настройки", onClick = onSettings)
+        SettingsLink(onSettings)
+        Text("${Config.APP_NAME} · ${Config.APP_VERSION} · ${Config.APP_DATE}",
+            color = Color(0xFF78818C), fontSize = 12.sp, textAlign = TextAlign.Center)
+        servers.singleOrNull()?.let { server ->
+            Text(server.displayName, color = Color(0xFF78818C), fontSize = 12.sp,
+                textAlign = TextAlign.Center)
+        }
     }
 }
 
@@ -220,7 +277,7 @@ fun TvButton(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) 
 
 // ───────────────────────────── Настройки ─────────────────────────────
 
-private enum class Field { HOST, PORT, RTSP, USER, PASSWORD }
+private enum class Field { NAME, HOST, PORT, RTSP, USER, PASSWORD }
 
 /**
  * Настройки: список серверов Frigate. Нажатие на сервер открывает его параметры.
@@ -270,13 +327,13 @@ private fun ServerListPage(
         runCatching { first.requestFocus() }
     }
     Column(
-        Modifier.fillMaxSize().background(Color(0xFF101418)).padding(horizontal = 40.dp, vertical = 24.dp),
+        Modifier.fillMaxSize().background(Color(0xFF101418)).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Настройки", color = Color.White, fontSize = 26.sp)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Серверы Frigate. Если их несколько, камеры всех серверов выводятся на главном экране по группам.",
+            "Задайте название и адрес каждого сервера. При запуске можно выбрать нужный сервер.",
             color = Color(0xFF9AA0A6),
             fontSize = 15.sp,
             textAlign = TextAlign.Center,
@@ -306,6 +363,7 @@ private fun ServerListPage(
 }
 
 /** Параметры одного сервера: адрес, порт, HTTPS, сертификат, логин и пароль, порт RTSP. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerEditPage(
     initial: Server,
@@ -324,6 +382,10 @@ private fun ServerEditPage(
     BackHandler(enabled = field == null) { onCancel() }
 
     when (field) {
+        Field.NAME -> TextInputPage("Название сервера", d.name, secret = false) { v ->
+            if (v != null) d = d.copy(name = v.trim())
+            field = null
+        }
         Field.HOST -> DigitPadPage("Адрес сервера", "IP-адрес (цифры и точка)", d.host, allowDot = true, maxLen = 40) { v ->
             if (v != null) d = d.copy(host = v.trim())
             field = null
@@ -350,7 +412,7 @@ private fun ServerEditPage(
                 runCatching { first.requestFocus() }
             }
             Column(
-                Modifier.fillMaxSize().background(Color(0xFF101418)).padding(horizontal = 40.dp, vertical = 16.dp),
+                Modifier.fillMaxSize().background(Color(0xFF101418)).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text("Сервер Frigate", color = Color.White, fontSize = 24.sp)
@@ -363,7 +425,9 @@ private fun ServerEditPage(
                 )
                 Spacer(Modifier.height(10.dp))
                 val w = Modifier.width(560.dp)
-                TvButton("Адрес:  ${d.host.ifEmpty { "не задан" }}", w.focusRequester(first)) { field = Field.HOST }
+                TvButton("Название:  ${d.name.ifBlank { "не задано" }}", w.focusRequester(first)) { field = Field.NAME }
+                Spacer(Modifier.height(6.dp))
+                TvButton("Адрес:  ${d.host.ifEmpty { "не задан" }}", w) { field = Field.HOST }
                 Spacer(Modifier.height(6.dp))
                 TvButton("Порт Frigate:  ${d.port}", w) { field = Field.PORT }
                 Spacer(Modifier.height(6.dp))
@@ -392,7 +456,8 @@ private fun ServerEditPage(
                 Spacer(Modifier.height(6.dp))
                 TvButton("Порт RTSP (видео):  ${d.rtspPort}", w) { field = Field.RTSP }
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TvButton("Проверить") {
                         scope.launch {
                             info = "Проверка…"
@@ -521,7 +586,7 @@ private fun TextInputPage(title: String, initial: String, secret: Boolean, onRes
     BackHandler { onResult(null) }
 
     Column(
-        Modifier.fillMaxSize().background(Color(0xFF101418)).padding(horizontal = 40.dp, vertical = 24.dp),
+        Modifier.fillMaxSize().background(Color(0xFF101418)).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(title, color = Color.White, fontSize = 26.sp)
@@ -568,8 +633,18 @@ fun GridScreen(
     showHeaders: Boolean,
     focusKey: String?,
     onReorder: (serverId: String, names: List<String>) -> Unit,
+    footer: @Composable () -> Unit,
     onOpen: (Camera) -> Unit,
 ) {
+    val configuration = LocalConfiguration.current
+    val isTelevision = (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+        Configuration.UI_MODE_TYPE_TELEVISION
+    val isPhone = !isTelevision && configuration.smallestScreenWidthDp < 600
+    val columns = when {
+        isPhone && configuration.orientation == Configuration.ORIENTATION_PORTRAIT -> 1
+        isPhone -> 2
+        else -> 3
+    }
     val focus = remember { FocusRequester() }
     val allKeys = groups.flatMap { g -> g.cams.orEmpty().map { it.key } }
     // камера, которую сейчас переставляют (удержание OK), и подсказка в этом режиме
@@ -581,8 +656,8 @@ fun GridScreen(
     }
     val target = if (moveKey != null) moveKey else if (focusKey != null && focusKey in allKeys) focusKey else allKeys.firstOrNull()
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        contentPadding = PaddingValues(24.dp),
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(if (isPhone) 12.dp else 24.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize(),
@@ -630,6 +705,7 @@ fun GridScreen(
                 }
             }
         }
+        item(key = "footer", span = { GridItemSpan(maxLineSpan) }) { footer() }
     }
 }
 

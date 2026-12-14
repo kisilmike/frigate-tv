@@ -1,11 +1,19 @@
 package local.frigatetv
 
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -38,11 +46,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,12 +69,16 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 private const val TAG = "FrigateTV"
 private val clockFormat = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault())
@@ -73,14 +87,19 @@ private val clockFormat = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()
  * Камера на весь экран.
  *  - живой поток: RTSP из go2rtc;
  *  - ← / → (нажатие): прыжок на 10 с, из живого потока ← открывает архив (HLS /vod Frigate);
- *  - ← / → (удержание): первые 10 с по минуте за 0,5 с, дальше по 30 минут за 0,5 с;
+ *  - ← / → (удержание): 1 мин/с, через 30 с — 5 мин/с, через 60 с — 10 мин/с;
  *    пока крутим, показываем кадры из записей на момент курсора, по отпусканию грузим нужный кусок архива;
  *  - → у живого края возвращает живой поток; OK — пауза в архиве; «Назад» — из архива в живой.
  */
 @OptIn(UnstableApi::class)
 @Composable
-fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
+fun PlayerScreen(cam: Camera, initialWall: Double? = null, onSwitch: (Int, Double?) -> Unit, onExit: () -> Unit) {
     val ctx = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isTelevision = (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+        Configuration.UI_MODE_TYPE_TELEVISION ||
+        ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+        !ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     val scope = rememberCoroutineScope()
     val exo = remember {
         // по умолчанию плеер копит 2,5 с перед стартом; для живого видео хватает 0,3 с
@@ -109,6 +128,15 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
     var paused by remember { mutableStateOf(false) }
     var scrubbing by remember { mutableStateOf(false) }
     var holdActive by remember { mutableStateOf(false) }
+    var speedIndex by remember { mutableIntStateOf(0) }
+    var speedNotice by remember { mutableStateOf<String?>(null) }
+    var speedNoticeSerial by remember { mutableIntStateOf(0) }
+    LaunchedEffect(speedNoticeSerial) {
+        delay(1800)
+        speedNotice = null
+    }
+    var touchFast by remember { mutableStateOf(false) }
+    var holdDirection by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf("● ЖИВОЙ") }
     var error by remember { mutableStateOf<String?>(null) }
     // есть ли звуковая дорожка в потоке (null — ещё не знаем)
@@ -121,14 +149,11 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
     var lastCenter by remember { mutableDoubleStateOf(0.0) }
     var holdJob by remember { mutableStateOf<Job?>(null) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
-    var previewJob by remember { mutableStateOf<Job?>(null) }
 
     // кадры из записей для быстрой перемотки
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
     var pendingT by remember { mutableStateOf<Double?>(null) }
-    var inFlight by remember { mutableIntStateOf(0) }
     var frameSeq by remember { mutableIntStateOf(0) }
-    var shownSeq by remember { mutableIntStateOf(0) }
     var frameWall by remember { mutableDoubleStateOf(0.0) }
 
     // пока живой поток не пошёл (ждём ключевой кадр), показываем свежие снимки вместо чёрного экрана
@@ -148,26 +173,26 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
 
     /**
      * Показать кадр из записи на момент [t] (Frigate: /recordings/<ts>/snapshot.jpg).
-     * Одновременно в полёте не больше двух запросов; пока они идут, запоминаем только самый
-     * свежий момент. Ответы приходят в любом порядке, показываем только более новый запрос.
+     * Один worker читает готовые превью. Пока он занят, сохраняем только самый свежий момент.
      */
-    fun showPreviewAt(t: Double) {
-        pendingT = t
-        if (inFlight >= 2) return
-        val next = pendingT ?: return
-        pendingT = null
-        inFlight++
-        val seq = ++frameSeq
-        previewJob = scope.launch {
-            val bmp = Api.recordingFrame(cam, next.toLong())
-            inFlight--
-            if (bmp != null && scrubbing && seq > shownSeq) {
-                shownSeq = seq
-                frame = bmp.asImageBitmap()
-                frameWall = next
+    fun showPreviewAt(t: Double) { pendingT = t }
+
+    LaunchedEffect(cam.key) {
+        val previews = ScrubPreview(ctx, cam)
+        try {
+            while (isActive) {
+                val t = pendingT
+                if (!scrubbing || t == null) { delay(25); continue }
+                pendingT = null
+                val generation = frameSeq
+                val bmp = previews.frame(t, if (holdActive) holdDirection else 0)
+                if (bmp != null && scrubbing && generation == frameSeq) {
+                    frame = bmp.asImageBitmap()
+                    frameWall = t
+                }
             }
-            val again = pendingT
-            if (again != null && scrubbing) showPreviewAt(again)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { previews.release() }
         }
     }
 
@@ -185,7 +210,7 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
         Log.i(TAG, "playLive: $why")
         setAudio(false)
         loadJob?.cancel()
-        previewJob?.cancel()
+        frameSeq++
         holdJob?.cancel()
         lastFrameAt.set(SystemClock.elapsedRealtime())
         holdActive = false
@@ -313,6 +338,7 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
 
     /** Отпустили клавишу: применить выбранный момент. */
     fun commit() {
+        frameSeq++
         Log.i(TAG, "commit cursor=$cursor needReload=$needReload")
         pendingT = null
         val t = cursor
@@ -334,17 +360,36 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
         }
     }
 
-    fun startHold(dir: Int) {
+    fun startHold(dir: Int, autoAccelerate: Boolean = false) {
         holdJob?.cancel()
+        speedIndex = 0
+        touchFast = false
+        holdDirection = dir
         holdJob = scope.launch {
             delay(Config.HOLD_START_DELAY_MS)
             holdActive = true
-            val t0 = System.currentTimeMillis()
+            audioExo.pause()
+            val startedAt = SystemClock.elapsedRealtime()
+            if (autoAccelerate) {
+                speedNotice = "1 мин/с"
+                speedNoticeSerial++
+            }
+            var previous = startedAt
             while (isActive) {
-                val held = (System.currentTimeMillis() - t0) / 1000.0
-                val step = if (held < Config.HOLD_SLOW_PHASE_SEC) Config.HOLD_SLOW_STEP_SEC else Config.HOLD_FAST_STEP_SEC
-                moveCursor(dir * step)
                 delay(Config.HOLD_TICK_MS)
+                val now = SystemClock.elapsedRealtime()
+                if (autoAccelerate) {
+                    val nextIndex = ((now - startedAt) / 30000L).toInt().coerceAtMost(2)
+                    if (nextIndex != speedIndex) {
+                        speedIndex = nextIndex
+                        speedNotice = "${(Config.SCRUB_SPEEDS[nextIndex] / 60).toInt()} мин/с"
+                        speedNoticeSerial++
+                    }
+                }
+                val elapsed = (now - previous).coerceAtMost(500) / 1000.0
+                previous = now
+                val speed = if (touchFast) 600.0 else Config.SCRUB_SPEEDS[speedIndex]
+                moveCursor(dir * speed * elapsed)
             }
         }
     }
@@ -353,7 +398,15 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
         holdJob?.cancel()
         holdJob = null
         holdActive = false
-        if (inHistory) commit()
+        holdDirection = 0
+        speedNotice = null
+        if (inHistory) commit() else if (liveAudio) audioExo.play()
+    }
+
+    fun switchCamera(direction: Int) {
+        val wall = if (inHistory) cursor ?: currentWall() else null
+        stopHold()
+        onSwitch(direction, wall)
     }
 
     DisposableEffect(Unit) {
@@ -493,7 +546,7 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        playLive("старт")
+        if (initialWall != null) loadWindow(initialWall) else playLive("старт")
         runCatching { focus.requestFocus() }
     }
 
@@ -524,9 +577,6 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
 
     BackHandler(enabled = inHistory) { playLive("кнопка Назад") }
 
-    // в архиве вокруг картинки чёрная рамка, чтобы сразу было видно, что это не живое видео
-    val frameMargin = if (inHistory) 40.dp else 0.dp
-
     Box(
         Modifier
             .fillMaxSize()
@@ -541,17 +591,17 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
                         val dir = if (ev.key == Key.DirectionLeft) -1 else 1
                         if (down && ev.nativeKeyEvent.repeatCount == 0) {
                             moveCursor(dir * Config.TAP_STEP_SEC)
-                            startHold(dir)
+                            startHold(dir, autoAccelerate = true)
                         }
                         if (up) stopHold()
                         true
                     }
                     // в живом просмотре ↑ / ↓ переключают на предыдущую / следующую камеру
                     Key.DirectionUp, Key.DirectionDown -> {
-                        if (down && ev.nativeKeyEvent.repeatCount == 0 && !inHistory) {
-                            onSwitch(if (ev.key == Key.DirectionUp) -1 else 1)
+                        if (down && ev.nativeKeyEvent.repeatCount == 0) {
+                            switchCamera(if (ev.key == Key.DirectionUp) -1 else 1)
                         }
-                        !inHistory
+                        true
                     }
                     Key.DirectionCenter, Key.Enter, Key.MediaPlayPause -> {
                         if (up && inHistory) {
@@ -573,7 +623,7 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
                     isFocusable = false
                 }
             },
-            modifier = Modifier.fillMaxSize().padding(frameMargin),
+            modifier = Modifier.fillMaxSize(),
         )
         if (!inHistory && !liveReady) {
             poster?.let {
@@ -592,16 +642,64 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
                         bitmap = it,
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(frameMargin),
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
         }
+        // Слой над PlayerView: AndroidView не должен перехватывать касания видео.
+        Box(
+            Modifier.fillMaxSize().pointerInput(cam.key) {
+                val swipeDistance = 64.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val direction = if (down.position.x < size.width / 2f) -1 else 1
+                    var moved = false
+                    var completed = false
+                    var switchDirection = 0
+                    startHold(direction)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            val delta = change.position - down.position
+                            // Движение отменяет отложенное удержание: свайп не перематывает архив.
+                            if (holdActive) {
+                                val edge = minOf(change.position.x, size.width - change.position.x)
+                                touchFast = edge < size.width * 0.15f
+                            }
+                            if (!moved && !holdActive && delta.getDistance() > viewConfiguration.touchSlop) {
+                                moved = true
+                                holdJob?.cancel()
+                                holdJob = null
+                            }
+                            change.consume()
+                            if (event.changes.any { it.id != down.id && it.pressed }) break
+                            if (!change.pressed) {
+                                completed = true
+                                if (moved && !holdActive &&
+                                    abs(delta.y) >= swipeDistance && abs(delta.y) > abs(delta.x)) {
+                                    switchDirection = if (delta.y < 0) 1 else -1
+                                } else if (!moved && !holdActive &&
+                                    change.uptimeMillis - down.uptimeMillis < Config.HOLD_START_DELAY_MS) {
+                                    moveCursor(direction * Config.TAP_STEP_SEC)
+                                }
+                                break
+                            }
+                        }
+                    } finally {
+                        // Даже при отмене жеста не оставляем перемотку работающей в фоне.
+                        stopHold()
+                    }
+                    if (completed && switchDirection != 0) switchCamera(switchDirection)
+                }
+            },
+        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(if (inHistory) 4.dp else 24.dp)
+                .padding(24.dp)
                 .background(Color(0x99000000))
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
@@ -612,14 +710,26 @@ fun PlayerScreen(cam: Camera, onSwitch: (Int) -> Unit, onExit: () -> Unit) {
                 SpeakerIcon(on = liveAudio || inHistory)
             }
             Text(
-                text = "   $status" + (error?.let { "   ⚠ $it" } ?: ""),
+                text = "   $status" + (if (holdActive) "  ${if (holdDirection < 0) "◀" else "▶"} ${if (touchFast) 10 else (Config.SCRUB_SPEEDS[speedIndex] / 60).toInt()} мин/с" else "") + (error?.let { "   ⚠ $it" } ?: ""),
                 color = Color.White,
                 fontSize = 20.sp,
             )
         }
-        if (inHistory) {
+        AnimatedVisibility(
+            visible = holdActive && speedNotice != null,
+            modifier = Modifier.align(Alignment.Center),
+            enter = fadeIn(), exit = fadeOut(),
+        ) {
             Text(
-                text = "←/→ удержание: перемотка   OK: пауза   Назад: к живому",
+                text = speedNotice ?: "",
+                color = Color.White, fontSize = 28.sp,
+                modifier = Modifier.background(Color(0xCC18212C), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 28.dp, vertical = 16.dp),
+            )
+        }
+        if (inHistory && isTelevision) {
+            Text(
+                text = "←/→ удержание: 1 → 5 → 10 мин/с · OK: пауза · Назад: живой",
                 color = Color(0xFFCCCCCC),
                 fontSize = 16.sp,
                 modifier = Modifier

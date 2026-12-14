@@ -14,8 +14,8 @@ android {
         applicationId = "local.frigatetv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4"
+        versionCode = 11
+        versionName = "0.5.4"
     }
 
     // Подпись релиза: ключ и пароли лежат вне репозитория (keystore.properties, см. README).
